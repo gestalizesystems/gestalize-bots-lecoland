@@ -11,6 +11,7 @@ const equipe = require("./equipe");
 const nps = require("./nps");
 const atendimentos = require("./atendimentos");
 const metricas = require("./metricas");
+const feriados = require("./feriados");
 
 let _enviarTexto = async () => {}; // texto — definido pelo ponto de entrada (Cloud API)
 let _enviarImagem = async () => {}; // imagem (link + legenda)
@@ -353,6 +354,7 @@ function foraDoHorario(dados) {
     hoje = partes.find((p) => p.type === "day").value + "/" + partes.find((p) => p.type === "month").value;
   } catch (_) { return false; }
   if (Array.isArray(exp.feriados) && exp.feriados.includes(hoje)) return true;
+  if (feriados.ehFeriadoNacional(hoje)) return true; // feriado nacional — não precisa cadastrar manualmente
   const agora = hh * 60 + mm;
   const faixa = wd === "Sun" ? exp.domingo : wd === "Sat" ? exp.sabado : exp.semana;
   if (!faixa || !faixa.abre || !faixa.fecha) return true;

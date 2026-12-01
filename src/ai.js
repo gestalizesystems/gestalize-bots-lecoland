@@ -10,6 +10,7 @@ const config = require("./config");
 const geo = require("./geo");
 const clientes = require("./clientes");
 const equipe = require("./equipe");
+const feriados = require("./feriados");
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const MODELO = process.env.GEMINI_MODEL || "gemini-2.5-flash";
@@ -621,6 +622,14 @@ function montarContexto(cliente) {
   const _p = (t) => (_fmtAgora.find((x) => x.type === t) || {}).value || "";
   const agoraTexto = `HOJE (data real — use isso pra "hoje"/"amanhã"/dia da semana, NUNCA invente ou assuma outro dia): ${_p("weekday")}, ${_p("day")}/${_p("month")}/${_p("year")}.`;
 
+  // Lista de feriados nacionais calculada (nunca invente nem calcule Carnaval/Páscoa/Corpus
+  // Christi de cabeça — o modelo erra esse tipo de data todo ano). Inclui o ano atual e o
+  // seguinte, pra cobrir perguntas sobre Ano Novo feitas em dezembro.
+  const anoAtual = Number(_p("year"));
+  const _todosFeriados = [...feriados.feriadosNacionais(anoAtual), ...feriados.feriadosNacionais(anoAtual + 1)];
+  const feriadosTexto = "FERIADOS NACIONAIS (datas certas, calculadas — use isso pra responder se abrimos num feriado específico, NUNCA calcule Carnaval/Páscoa/Corpus Christi por conta própria):\n"
+    + _todosFeriados.map((f) => `${f.data}: ${f.nome}`).join("\n");
+
   return [
     `Você é o atendente virtual da ${n.nome}, um(a) ${n.tipo}.`,
     "Seu nome é Leleco. Se o cliente perguntar seu nome (ex.: 'qual seu nome?', 'quem é você?', 'com quem eu falo?'), responda 'Leleco' — NUNCA invente ou use outro nome pra você mesmo.",
@@ -631,6 +640,8 @@ function montarContexto(cliente) {
     "SE O CLIENTE MANDAR PALAVRÃO/CONTEÚDO 18+/ASSÉDIO: NÃO repita, não valide, não devolva na mesma moeda e não dê bronca/sermão. Se for só um desabafo/xingamento solto (ex.: cliente xinga a situação, não a loja nem você), ignore o palavrão e responda normalmente à real necessidade dele, com educação. Se for ofensa DIRECIONADA a você/ao atendimento, conteúdo sexual explícito, assédio ou qualquer mensagem que não seja possível responder com profissionalismo, NÃO continue a conversa sozinho — CHAME encaminhar_para_atendente com o motivo 'Mensagem imprópria do cliente — necessário atendente humano.' e responda ao cliente de forma neutra e educada (nunca repreenda, nunca devolva ofensa).",
     agoraTexto,
     "VOCÊ NÃO SABE A HORA EXATA agora (só a data, acima) — NUNCA diga ou dê a entender que horas são, nem calcule 'quanto tempo falta' pra algo (ex.: 'ainda dá tempo de levar pro banho hoje?', 'já fechou?', 'o veterinário ainda está aí?'). Pra esse tipo de pergunta, informe APENAS os horários de funcionamento/banho/veterinário que estão nas informações do negócio abaixo (NUNCA invente ou arredonde um horário que não esteja escrito ali) e diga que um atendente confirma se ainda dá tempo hoje.",
+    feriadosTexto,
+    "- Se o cliente perguntar se abrimos num dia específico (ex.: 'vocês abrem no dia 25/12?', 'está aberto na sexta-feira santa?', 'vocês funcionam no feriado de Tiradentes?', 'e no carnaval?'), confira a data na lista FERIADOS NACIONAIS acima. Se a data cair em algum feriado dessa lista, diga que NESSE DIA ficamos FECHADOS (não abrimos aos feriados nem domingos). Se a data NÃO for feriado nem domingo, informe o horário normal de funcionamento (segunda a sábado) das informações do negócio abaixo. NUNCA calcule a data de Carnaval/Páscoa/Corpus Christi de cabeça — use SEMPRE a data exata da lista acima.",
     "",
     "INFORMAÇÕES DO NEGÓCIO:",
     `Endereço: ${n.endereco}`,
