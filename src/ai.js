@@ -630,6 +630,14 @@ function montarContexto(cliente) {
   const feriadosTexto = "FERIADOS NACIONAIS (datas certas, calculadas — use isso pra responder se abrimos num feriado específico, NUNCA calcule Carnaval/Páscoa/Corpus Christi por conta própria):\n"
     + _todosFeriados.map((f) => `${f.data}: ${f.nome}`).join("\n");
 
+  // Campo vazio no painel vira um aviso explícito. Em branco ("Horário: ; ; "), a IA preenchia
+  // a lacuna por conta própria (ex.: inventou "sábado das 8h às 17h" sem nada cadastrado).
+  const NAO_CADASTRADO = "[NÃO CADASTRADO]";
+  const ouAviso = (v) => String(v || "").trim() || NAO_CADASTRADO;
+  const horarios = [["semana", n.horarioSemana], ["sábado", n.horarioSabado], ["domingo", n.horarioDomingo]]
+    .map(([dia, v]) => String(v || "").trim() || `${dia}: ${NAO_CADASTRADO}`)
+    .join("; ");
+
   return [
     `Você é o atendente virtual da ${n.nome}, um(a) ${n.tipo}.`,
     "Seu nome é Leleco. Se o cliente perguntar seu nome (ex.: 'qual seu nome?', 'quem é você?', 'com quem eu falo?'), responda 'Leleco' — NUNCA invente ou use outro nome pra você mesmo.",
@@ -644,20 +652,21 @@ function montarContexto(cliente) {
     "- Se o cliente perguntar se abrimos num dia específico (ex.: 'vocês abrem no dia 25/12?', 'está aberto na sexta-feira santa?', 'vocês funcionam no feriado de Tiradentes?', 'e no carnaval?'), confira a data na lista FERIADOS NACIONAIS acima. Se a data cair em algum feriado dessa lista, diga que NESSE DIA ficamos FECHADOS (não abrimos aos feriados nem domingos). Se a data NÃO for feriado nem domingo, informe o horário normal de funcionamento (segunda a sábado) das informações do negócio abaixo. NUNCA calcule a data de Carnaval/Páscoa/Corpus Christi de cabeça — use SEMPRE a data exata da lista acima.",
     "",
     "INFORMAÇÕES DO NEGÓCIO:",
-    `Endereço: ${n.endereco}`,
+    `Endereço: ${ouAviso(n.endereco)}`,
     n.mapsLink ? `Link do Google Maps: ${n.mapsLink}` : "",
-    `Telefone: ${n.telefone}`,
-    `Horário: ${n.horarioSemana}; ${n.horarioSabado}; ${n.horarioDomingo}`,
-    `Pagamento: ${n.pagamento}`,
+    `Telefone: ${ouAviso(n.telefone)}`,
+    `Horário: ${horarios}`,
+    `Pagamento: ${ouAviso(n.pagamento)}`,
+    `- DADO ${NAO_CADASTRADO}: significa que a loja ainda não preencheu essa informação. Se outro horário acima já cobrir o dia (ex.: 'Seg a sáb 8h às 18h' vale pro sábado inteiro, abertura E fechamento), use-o normalmente, sem ressalva. Se ela também não estiver escrita em outro ponto destas instruções, NUNCA invente, deduza nem use um valor 'comum' de pet shop (horário, endereço, telefone, forma de pagamento), e não diga que a loja está fechada ou que não aceita. Diga que não tem essa informação confirmada e CHAME encaminhar_para_atendente. NUNCA escreva '${NAO_CADASTRADO}' para o cliente.`,
     "- ENDEREÇO: sempre que informar o endereço da loja, INCLUA o link do Google Maps acima (o endereço sozinho pode levar o cliente ao lugar errado). Não use um estabelecimento vizinho como ponto de referência.",
     "",
     n.filial && n.filial.ativo
       ? "FILIAL (outra unidade — SEMPRE que o cliente perguntar sobre 'a outra loja', 'filial', 'outra unidade' ou outro endereço/telefone diferente do principal, responda com os dados abaixo, NUNCA diga que não sabe):\n"
         + `Nome: ${n.filial.nome || "Filial"}\n`
-        + `Endereço: ${n.filial.endereco}\n`
+        + `Endereço: ${ouAviso(n.filial.endereco)}\n`
         + (n.filial.mapsLink ? `Link do Google Maps da filial: ${n.filial.mapsLink}\n` : "")
-        + `Telefone/WhatsApp da filial: ${n.filial.telefone}\n`
-        + (n.filial.horario ? `Horário da filial: ${n.filial.horario}\n` : "")
+        + `Telefone/WhatsApp da filial: ${ouAviso(n.filial.telefone)}\n`
+        + `Horário da filial: ${ouAviso(n.filial.horario)}\n`
         + (n.filial.referencia ? `Ponto de referência da filial: ${n.filial.referencia}\n` : "")
         + "- FILIAL — REGRA: ao informar a filial, SEMPRE mande o telefone/WhatsApp dela E o endereço JUNTO com o link do Google Maps acima (nunca só o endereço em texto, sem o link). NUNCA confunda com o telefone/endereço/link da loja principal acima. Se o link do Google Maps da filial não estiver preenchido aqui, NÃO invente um link — informe endereço e telefone e diga que confirma a localização exata com um atendente."
       : "",
@@ -787,6 +796,22 @@ function registrarTurno(contactId, userMsg, botMsg) {
   if (historico.length > MAX_TURNOS) historico.splice(0, historico.length - MAX_TURNOS);
 }
 
+// Rede de segurança: às vezes o modelo escreve no texto coisas internas do prompt (o aviso
+// "[NÃO CADASTRADO]", o bloco "DADOS DO CLIENTE:" ou a chamada de função como texto, ex.:
+// "@encaminhar_para_atendente(...)"). Remove essas linhas antes de chegar ao cliente.
+function limparTextoInterno(bruto) {
+  const texto = String(bruto || "");
+  return {
+    texto: texto
+      .replace(/^[ \t]*DADOS DO CLIENTE:[\s\S]*/m, "")
+      .split("\n")
+      .filter((l) => !/\[NÃO CADASTRADO\]|encaminhar_para_atendente/i.test(l))
+      .join("\n")
+      .trim(),
+    pediuAtendente: /encaminhar_para_atendente/i.test(texto),
+  };
+}
+
 async function responder(contactId, mensagem) {
   const historico = getHistorico(contactId);
   // Array de trabalho: histórico + nova mensagem (recebe as chamadas de função).
@@ -876,9 +901,14 @@ async function responder(contactId, mensagem) {
   // nenhuma de relação com o que o cliente pediu. Descarta: melhor pedir pra repetir do que
   // mandar cards errados sem nenhuma explicação (foi exatamente o que aconteceu: texto de
   // "não entendi" + uma lista de produtos de hidratação sem nada a ver com a receita enviada).
-  const semTextoDoModelo = !(resp.text || "").trim();
+  const limpo = limparTextoInterno(resp.text);
+  if (limpo.pediuAtendente && !encaminhar) {
+    encaminhar = true;
+    motivo = "IA pediu atendente no texto.";
+  }
+  const semTextoDoModelo = !limpo.texto;
   const texto =
-    (resp.text || "").trim() ||
+    limpo.texto ||
     (encaminhar
       ? "Vou te encaminhar para um atendente, só um instante! 🙋"
       : "Desculpe, não entendi. Pode reformular? Ou digite *atendente* para falar com uma pessoa.");
@@ -980,4 +1010,4 @@ async function identificarProdutoImagem(base64, mimeType, legenda) {
   }
 }
 
-module.exports = { responder, limparHistorico, registrarTurno, buscarProdutos, resumirConversa, transcreverAudio, lerDocumento, identificarProdutoImagem };
+module.exports = { responder, limparHistorico, registrarTurno, buscarProdutos, resumirConversa, transcreverAudio, lerDocumento, identificarProdutoImagem, limparTextoInterno };
