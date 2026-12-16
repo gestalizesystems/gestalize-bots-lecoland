@@ -12,6 +12,7 @@ const nps = require("./nps");
 const atendimentos = require("./atendimentos");
 const metricas = require("./metricas");
 const feriados = require("./feriados");
+const { corrigirPeso, limparRespostaNps } = require("./texto");
 
 let _enviarTexto = async () => {}; // texto — definido pelo ponto de entrada (Cloud API)
 let _enviarImagem = async () => {}; // imagem (link + legenda)
@@ -512,7 +513,8 @@ async function processar(from, _textoRaw, nomeWpp) {
   const _semAnuncio = _posAnuncio >= 0 ? _bruto.slice(0, _posAnuncio) : _bruto;
   // \x1F = marcador interno de "citação" (cliente respondeu a uma mensagem anterior do bot)
   const ehCitacao = _semAnuncio.startsWith("\x1F");
-  const texto = ehCitacao ? _semAnuncio.slice(1) : _semAnuncio;
+  // Corrige "10kl"/"10kgs" → "10kg" já na entrada, pra triagem, busca e IA lerem o mesmo peso.
+  const texto = corrigirPeso(ehCitacao ? _semAnuncio.slice(1) : _semAnuncio);
 
   const dados = config.get();
   if (!dados.botAtivo) return;
@@ -552,13 +554,13 @@ async function processar(from, _textoRaw, nomeWpp) {
       // pesquisa. Não retorna: a mensagem segue pro fluxo normal de atendimento abaixo.
       aguardandoNps.delete(from);
     } else {
-      const t = String(texto || "").trim();
+      const t = limparRespostaNps(texto); // "10😍👏" → "10"
       // Aceita dois formatos: (1) resposta CURTA e OBJETIVA — "8", "nota 9", "10!" — ou
       // (2) nota LOGO NO INÍCIO seguida de pontuação e um comentário — "10, sempre bom preço",
       // "9 - ótimo atendimento". NUNCA extrai um número de dentro de uma frase/pergunta de
       // verdade (ex.: "chega antes das 2 horas" não é nota 2, "2 pacotes de ração" não é nota 2
       // — falta a pontuação logo depois do número) nem de transcrição de áudio.
-      const mCurta = t.length <= 12 ? /^(?:nota\s*:?\s*)?(\d{1,7})\s*[!.]?$/i.exec(t) : null;
+      const mCurta = t.length <= 12 ? /^(?:nota\s*:?\s*)?(\d{1,7})\s*[!.\s]*$/i.exec(t) : null;
       const notaCurta = mCurta ? normalizarNotaNps(mCurta[1]) : null;
       // Separador aceita pontuação OU quebra de linha — cliente às vezes manda a nota e o
       // elogio como DUAS mensagens do WhatsApp seguidas ("10" / "Como sempre!!!❤️"), que o
@@ -571,7 +573,7 @@ async function processar(from, _textoRaw, nomeWpp) {
         aguardandoNps.delete(from);
         ultimaMsgTs.delete(from); // qualquer resposta ao NPS nunca reabre em atendimentos
         const { id, nota } = nps.registrar(from, notaDigitada);
-        if (mComComentario && mComComentario[2]) nps.comentar(id, mComComentario[2].trim());
+        if (mComComentario && mComComentario[2]) nps.comentar(id, String(texto).trim().replace(/^\D*\d+[\s\-,:.*]*/, "")); // original, com os emojis
         if (nota <= 6) {
           await enviar(from, "Poxa, sentimos muito pela experiência! 😔 Em breve um atendente vai entrar em contato. 🐾");
         } else {

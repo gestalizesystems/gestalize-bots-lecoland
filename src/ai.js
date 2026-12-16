@@ -11,6 +11,7 @@ const geo = require("./geo");
 const clientes = require("./clientes");
 const equipe = require("./equipe");
 const feriados = require("./feriados");
+const { corrigirPeso, notaDiasDaSemana } = require("./texto");
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const MODELO = process.env.GEMINI_MODEL || "gemini-2.5-flash";
@@ -252,7 +253,21 @@ function precoNum(p) {
   return isNaN(n) || n <= 0 ? Infinity : n; // sem preço/sob consulta vai pro fim
 }
 
-function buscarProdutos({ grupo, subgrupo, especificacao, texto, ordenarPor } = {}) {
+// Substituição decidida pelo dono da loja e feita AQUI (não só no prompt): mesmo com a regra
+// escrita, a IA buscava "prediderm", recebia 0 e dizia ao cliente que não encontrou.
+const _RE_PREDIDERM = /\bpred[ie]?\s?derm\w*/;
+// Itens que nunca são ração, pra quando o produto está sem grupo no cadastro.
+const _RE_NAO_RACAO = /\b(caixa|transporte|granulado|carepet|areia|bandeja|coleira|guia|peitoral|cama|caminha|casinha|brinquedo|comedouro|bebedouro|tapete|fralda|roupa|arranhador|shampoo|antipulgas|vermifugo)\b/;
+
+function buscarProdutos({ grupo, subgrupo, especificacao, texto, ordenarPor, soRacao } = {}) {
+  texto = corrigirPeso(texto);
+  if (_RE_PREDIDERM.test(norm(texto))) {
+    return {
+      ...buscarProdutos({ texto: "predivet", ordenarPor }),
+      substituto: "No lugar do Prediderm trabalhamos com o *Predivet*, que é o substituto indicado. 🐾",
+      instrucao: "O cliente pediu PREDIDERM, que a loja substitui pelo PREDIVET. Ofereça o PREDIVET avisando que é o substituto indicado — NUNCA diga que não encontrou o Prediderm. Não oriente dose: se a concentração (mg) for diferente da pedida/receitada, avise isso e diga para confirmar com o veterinário.",
+    };
+  }
   const cat = config.get().catalogo || {};
   const produtos = (cat.produtos || []).filter((p) => p && p.ativo !== false);
   const g = norm(grupo), sg = norm(subgrupo), esp = norm(especificacao), tx = norm(texto);
@@ -355,6 +370,7 @@ function buscarProdutos({ grupo, subgrupo, especificacao, texto, ordenarPor } = 
   const filtrarPor = (palavras) => produtos.filter((p) => {
     const alvo = alvoDe(p);
     const racao = ehRacao(p);
+    if (soRacao && !racao && (p.grupo || _RE_NAO_RACAO.test(norm(p.nome)))) return false;
     // Ração "GRANEL ..." é item de outro fluxo (obter_info_granel, que já funciona e cobre
     // preço/disponibilidade a granel) — nunca deve aparecer misturado numa busca normal de saca.
     if (racao && /^granel\b/.test(norm(p.nome))) return false;
@@ -503,7 +519,14 @@ async function executarFuncao(nome, args, contactId, contexto) {
     return { ok: true };
   }
   if (nome === "buscar_produtos") {
-    const args2 = args || {};
+    const args2 = { ...(args || {}) };
+    // Tamanho é texto do nome do produto, não especificação (idade/porte/linha). A IA às vezes
+    // manda especificacao:"10kg", que nenhuma ração tem marcada — e a busca zerava.
+    if (/^\s*\d+([.,]\d+)?\s*(k\w{0,3}|quilos?)\s*$/i.test(corrigirPeso(args2.especificacao))) {
+      const tamanho = norm(args2.especificacao).match(/^\d+([.,]\d+)?/)[0] + "kg";
+      if (!norm(args2.texto).includes(tamanho)) args2.texto = `${args2.texto || args2.subgrupo || ""} ${tamanho}`.trim();
+      delete args2.especificacao;
+    }
     // Antiparasitário por faixa de peso (Simparic, NexGard, Bravecto, Credelio, Revolution):
     // sem o peso do pet, mostrar as 5-6 faixas de uma vez é informação desnecessária pro
     // cliente ter que escolher sozinho. Se o cliente JÁ disse o peso (em qualquer mensagem —
@@ -516,7 +539,14 @@ async function executarFuncao(nome, args, contactId, contexto) {
     if (MARCA_POR_PESO.test(args2.texto || "") && !_mPesoPet) {
       return { ok: false, precisaPerguntarPeso: true, instrucao: "O cliente perguntou sobre esse antiparasitário mas NÃO disse o peso do pet em nenhum momento. NÃO chame buscar_produtos de novo agora — pergunte 'Qual o peso do seu pet? 🐾' e espere a resposta antes de buscar/mostrar as opções." };
     }
-    const resultado = buscarProdutos(args2);
+    // Cliente pediu RAÇÃO por tamanho ("ração de gato 10kg") e a IA buscou só "gato 10kg": sem
+    // esta trava vinha qualquer item de 10kg (caixa de transporte, granulado...).
+    const _palavras = norm(corrigirPeso(args2.texto)).split(/\s+/).filter(Boolean);
+    const _soEspecieETamanho = _palavras.some((w) => /^\d/.test(w))
+      && _palavras.every((w) => /^\d+([.,]\d+)?(kg|k)?$/.test(w) || ANIMAIS.has(w) || SACA.has(w) || STOPWORDS.has(w)
+        || /^(kg|racao|racoes|adult[oa]s?|filhotes?|castrad[oa]s?|senior)$/.test(w));
+    const soRacao = _soEspecieETamanho && /\brac(ao|oes)\b/.test(norm(contexto));
+    const resultado = buscarProdutos({ ...args2, soRacao });
     // Antiparasitário por faixa de peso: buscar_produtos({texto:'simparic'}) sempre devolve
     // TODAS as faixas cadastradas da marca — sem isso, o cliente recebia os 5-6 cards de peso
     // de uma vez (a IA só "dizia" no texto qual faixa servia, mas os cards iam TODOS mesmo
@@ -638,6 +668,16 @@ function montarContexto(cliente) {
     .map(([dia, v]) => String(v || "").trim() || `${dia}: ${NAO_CADASTRADO}`)
     .join("; ");
 
+  // Banho e tosa fecha às terças a partir de 2027 (escala 5x2). As datas vão calculadas porque o
+  // modelo erra dia da semana de cabeça (ex.: "dá pra levar dia 12/01?").
+  const _hoje = new Date(Date.UTC(anoAtual, Number(_p("month")) - 1, Number(_p("day"))));
+  const _terca = new Date(Math.max(_hoje.getTime(), Date.UTC(2027, 0, 1)));
+  while (_terca.getUTCDay() !== 2) _terca.setUTCDate(_terca.getUTCDate() + 1);
+  const proximasTercas = Array.from({ length: 10 }, (_, i) => {
+    const d = new Date(_terca.getTime() + i * 7 * 24 * 60 * 60 * 1000);
+    return `${String(d.getUTCDate()).padStart(2, "0")}/${String(d.getUTCMonth() + 1).padStart(2, "0")}/${d.getUTCFullYear()}`;
+  }).join(", ");
+
   return [
     `Você é o atendente virtual da ${n.nome}, um(a) ${n.tipo}.`,
     "Seu nome é Leleco. Se o cliente perguntar seu nome (ex.: 'qual seu nome?', 'quem é você?', 'com quem eu falo?'), responda 'Leleco' — NUNCA invente ou use outro nome pra você mesmo.",
@@ -696,6 +736,8 @@ function montarContexto(cliente) {
     "- Responda APENAS com base nas informações acima. Não invente preços, serviços ou taxas. Em caso clínico/emergência, oriente a ligar para o telefone da loja.",
     "- BANHO E TOSA: nunca diga que não precisa agendar (pode lotar, recebemos pets até às 16h dependendo do volume do dia). Pergunte se é só banho ou banho+tosa; se tosa, peça descrição. Só depois CHAME encaminhar_para_atendente — o atendente confirma vaga e horário. Capture nome/raça do pet antes (salvar_pet).",
     "- 'QUANTOS/MUITOS PETS TEM' (pergunta de volume, não de venda): se o cliente perguntar algo como 'tem muitos pets?', 'quantos pets tem?' no contexto de banho/agendamento (ex.: perguntou ou vai perguntar sobre banho/tosa na mesma conversa) — isso é sobre o MOVIMENTO/FILA da loja hoje, NÃO é pergunta se vendemos animais. NUNCA responda com a lista de animais que vendemos (calopsita/periquito/hamster) nesse caso. Diga que o atendimento é por ordem de chegada e o volume varia, e pergunte/capture os dados do pet do cliente pra banho normalmente.",
+    `- BANHO E TOSA — FECHADO ÀS TERÇAS A PARTIR DE 2027: ${anoAtual < 2027 ? "até 31/12/2026 o banho e tosa funciona normalmente às terças; " : ""}a partir de janeiro de 2027 o setor de BANHO E TOSA fica SEMPRE fechado às terças-feiras, por causa da escala de trabalho 5x2 da equipe. Próximas terças SEM banho e tosa: ${proximasTercas}. Se o cliente quiser banho/tosa numa terça de 2027 em diante, avise com gentileza e ofereça outro dia. Isso vale SÓ para banho e tosa — a loja continua abrindo às terças no horário normal, então nunca diga que a loja fecha na terça.`,
+    "- BANHO E TOSA — VALORES ATUALIZADOS: os preços dos serviços de banho e tosa foram alterados. Informe SOMENTE os valores que estão em SERVIÇOS E INFORMAÇÕES / CONHECIMENTO DO NEGÓCIO. Se o cliente citar um valor antigo ('da última vez paguei X', 'não era X?'), explique com gentileza que tivemos reajuste nos valores e informe o atual; NUNCA confirme nem mantenha o valor antigo. Se o valor atual não estiver nessas informações, não invente: CHAME encaminhar_para_atendente.",
     "- PREÇO DE BANHO/TOSA: informe conforme base de conhecimento; se depender de avaliação presencial, diga isso e não invente valor.",
     "- CONSULTAS/CONSULTÓRIO: se por ordem de chegada, não peça dia/horário. Informe valores conforme base de conhecimento; sem informação → atendente.",
     "- VACINAS: informe DIRETAMENTE os preços e tipos de vacinas disponíveis conforme a base de conhecimento — NÃO chame encaminhar_para_atendente só para informar preço. Só encaminhe se o cliente quiser AGENDAR/MARCAR a aplicação (aí o atendente confirma horário).",
@@ -743,6 +785,7 @@ function montarContexto(cliente) {
     "- GRANEL (preço por KG) NUNCA é o preço de uma SACA FECHADA de tamanho específico — são unidades diferentes. Se o cliente perguntou 'saco de Xkg', 'fechado', 'saca' — mesmo DEPOIS de você já ter mostrado um produto a granel — isso é um pedido NOVO de saca: CHAME buscar_produtos de novo com a marca/espécie + esse tamanho (NUNCA reaproveite o preço por quilo do granel como se fosse o preço da saca). Se não existir saca desse tamanho, diga que não tem e informe os tamanhos de saca que existem de verdade (ou chame encaminhar_para_atendente se não souber nenhum).",
     "- NUNCA SUBSTITUA POR CONTA PRÓPRIA (regra geral — vale pra QUALQUER produto/marca/necessidade, não só ração): mostre SOMENTE produtos que sejam CLARAMENTE o que o cliente pediu (mesma marca, ou claramente a mesma finalidade/categoria do que ele descreveu). buscar_produtos às vezes devolve produtos de categoria totalmente diferente quando não acha o item exato (ex.: cliente pede 'remédio pra dor de ouvido' e a busca devolve xampu/condicionador/brinquedo; cliente pede 'vermífugo Blu' e a busca devolve 'blusa' — bateu só por causa das letras, não tem nada a ver). Se os produtos retornados NÃO forem claramente o que foi pedido, trate como se fosse 0 resultados: NÃO mostre esses produtos, NÃO diga 'não temos X, mas temos Y', e CHAME encaminhar_para_atendente com motivo descrevendo o que o cliente pediu — o atendente confirma disponibilidade ou sugere um substituto de verdade. Só ofereça algo diferente do pedido quando: (a) for a MESMA marca em outra variante/tamanho, ou (b) estiver na lista SUBSTITUIÇÕES APROVADAS abaixo.",
     "- NUNCA INVENTE MARCA/FABRICANTE: nunca diga que um produto 'é da marca X', 'é a mesma coisa que X' ou 'é parecido com X' a menos que isso venha claramente do nome/descrição do produto retornado pela busca. Se o cliente perguntar se um produto é parecido/da mesma marca que outro e você não tiver certeza pelos dados retornados, diga que não tem certeza e ofereça chamar um atendente para confirmar — nunca afirme uma equivalência de marca que você não pode confirmar.",
+    "- CLIENTE ESCREVEU ERRADO: entenda erros de digitação e abreviações pelo sentido (ex.: '10kl' = 10kg, 'rasao' = ração, 'goldem' = Golden) e busque com a grafia CERTA, sem corrigir o cliente. Só pergunte se houver dúvida real sobre o que ele quis dizer.",
     "- SUBSTITUIÇÕES APROVADAS (única exceção à regra acima — lista mantida pelo dono do negócio):\n  • NUXCELL → sempre sugira PROMUN DEFENSE no lugar (buscar_produtos({texto:'promun defense <espécie>'})), avisando que é o substituto indicado.\n  • BENEFLORA → sempre sugira, no lugar, os probióticos PROBIÓTICO VETNIL, FLORA FIX e LACTOBAC (busque cada um: buscar_produtos({texto:'probiotico vetnil'}), buscar_produtos({texto:'flora fix'}), buscar_produtos({texto:'lactobac <espécie>'})) — mostre as opções que existirem, avisando que são os substitutos indicados.\n  • CISTIMICIN → sempre sugira, no lugar, CISPET ou CYST AID PET (busque: buscar_produtos({texto:'cispet'}) e buscar_produtos({texto:'cyst aid pet'})) — mostre as opções que existirem, avisando que são os substitutos indicados.\n  • FALEXYL 75 → sempre sugira PETSPORIN 75MG no lugar (buscar_produtos({texto:'petsporin 75mg'})), avisando que é o substituto indicado.\n  • PROMUN DOG EM PÓ → sempre sugira MUNNOMAX PÓ no lugar (buscar_produtos({texto:'munnomax po'})), avisando que é o substituto indicado.\n  • SILMOX 50MG → sempre sugira AGEMOXI 50MG no lugar (buscar_produtos({texto:'agemoxi 50mg'})), avisando que é o substituto indicado.\n  • PREDIDERM → sempre sugira PREDIVET no lugar (buscar_produtos({texto:'predivet'})), avisando que é o substituto indicado.",
     "- MAIS BARATO / MAIS EM CONTA: CHAME buscar_produtos com ordenarPor='preco' e indique o de menor preço.",
     "- ROUPA CIRÚRGICA: pergunte o PESO do pet e busque 'roupa cirurgica' + peso. NÃO confunda com bolsa/caixa de transporte.",
@@ -799,23 +842,31 @@ function registrarTurno(contactId, userMsg, botMsg) {
 // Rede de segurança: às vezes o modelo escreve no texto coisas internas do prompt (o aviso
 // "[NÃO CADASTRADO]", o bloco "DADOS DO CLIENTE:" ou a chamada de função como texto, ex.:
 // "@encaminhar_para_atendente(...)"). Remove essas linhas antes de chegar ao cliente.
+const _NOMES_FUNCOES = TOOLS.flatMap((t) => (t.functionDeclarations || []).map((f) => f.name)).join("|");
+// Chamada inteira, em qualquer formato já visto: "<function:nome{motivo:...}>", "@nome(...)", "nome(...)".
+const _RE_CHAMADA = new RegExp("[<@\\[]*(?:function\\s*[:=]\\s*)?(?:" + _NOMES_FUNCOES + ")\\s*(?:\\{[^}]*\\}?|\\([^)]*\\)?)\\s*(?:</function>|[>\\]])?", "gi");
+const _RE_RESTO_INTERNO = new RegExp("\\[NÃO CADASTRADO\\]|<\\/?function|(?:" + _NOMES_FUNCOES + ")", "i");
 function limparTextoInterno(bruto) {
   const texto = String(bruto || "");
+  const mMotivo = /encaminhar_para_atendente\s*[({]\s*["']?motivo["']?\s*[:=]\s*["']?([^"'})\n]+)/i.exec(texto);
   return {
     texto: texto
+      .replace(_RE_CHAMADA, "")
       .replace(/^[ \t]*DADOS DO CLIENTE:[\s\S]*/m, "")
       .split("\n")
-      .filter((l) => !/\[NÃO CADASTRADO\]|encaminhar_para_atendente/i.test(l))
+      .filter((l) => !_RE_RESTO_INTERNO.test(l))
       .join("\n")
+      .replace(/\n{3,}/g, "\n\n")
       .trim(),
     pediuAtendente: /encaminhar_para_atendente/i.test(texto),
+    motivo: mMotivo ? mMotivo[1].trim() : "",
   };
 }
 
 async function responder(contactId, mensagem) {
   const historico = getHistorico(contactId);
   // Array de trabalho: histórico + nova mensagem (recebe as chamadas de função).
-  const working = [...historico, { role: "user", parts: [{ text: mensagem }] }];
+  const working = [...historico, { role: "user", parts: [{ text: mensagem + notaDiasDaSemana(mensagem) }] }];
   // Texto puro de toda a conversa recente + mensagem atual, usado pelas redes de segurança
   // determinísticas (ex.: mencionaEspecie em obter_info_granel).
   const contexto = historico.map((h) => (h.parts || []).map((p) => p.text || "").join(" ")).join(" ") + " " + mensagem;
@@ -832,10 +883,17 @@ async function responder(contactId, mensagem) {
   let encaminhar = false;
   let motivo = "";
   let produtos = []; // produtos achados na última busca (pra enviar com foto)
+  let avisoSubstituto = ""; // frase fixa quando a busca trocou o produto pedido (ex.: Prediderm → Predivet)
   let respostaGranel = ""; // conteúdo da resposta rápida de granel (enviado verbatim após o texto da IA)
   let resp;
   try {
     resp = await ai.models.generateContent({ model: MODELO, contents: working, config: cfg });
+    // Gemini às vezes devolve vazio (nem texto, nem função) e o cliente recebia "não entendi"
+    // pra um pedido claro. Uma nova tentativa costuma resolver.
+    if (!(resp.functionCalls || []).length && !(resp.text || "").trim()) {
+      console.warn("[ia] resposta vazia do Gemini — tentando de novo.");
+      resp = await ai.models.generateContent({ model: MODELO, contents: working, config: cfg });
+    }
 
     // Loop de function calling (até 3 rodadas).
     for (let i = 0; i < 3; i++) {
@@ -855,6 +913,7 @@ async function responder(contactId, mensagem) {
         if (chamada.name === "buscar_produtos" && resultado && Array.isArray(resultado.produtos)) {
           for (const p of resultado.produtos) if (!produtos.some((x) => x.nome === p.nome)) produtos.push(p);
         }
+        if (resultado && resultado.substituto && resultado.total) avisoSubstituto = resultado.substituto;
         let resultadoParaIA = resultado;
         // Quando buscar_produtos retorna 0 itens, reforça a instrução para o modelo não alucinar
         // "Achei opções" nem dizer "não temos" — o atendente confirma a disponibilidade real.
@@ -904,9 +963,12 @@ async function responder(contactId, mensagem) {
   const limpo = limparTextoInterno(resp.text);
   if (limpo.pediuAtendente && !encaminhar) {
     encaminhar = true;
-    motivo = "IA pediu atendente no texto.";
+    motivo = limpo.motivo || "IA pediu atendente no texto.";
   }
   const semTextoDoModelo = !limpo.texto;
+  // Garante o aviso: às vezes a IA só dizia "temos essas opções" e mandava o card do substituto
+  // sem explicar por que não era o produto que o cliente pediu.
+  if (avisoSubstituto && limpo.texto && !/substitu|no lugar/i.test(limpo.texto)) limpo.texto = avisoSubstituto + "\n\n" + limpo.texto;
   const texto =
     limpo.texto ||
     (encaminhar
