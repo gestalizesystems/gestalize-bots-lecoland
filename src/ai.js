@@ -12,6 +12,7 @@ const clientes = require("./clientes");
 const equipe = require("./equipe");
 const feriados = require("./feriados");
 const { corrigirPeso, notaDiasDaSemana } = require("./texto");
+const { pesquisarPet } = require("./pesquisa");
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const MODELO = process.env.GEMINI_MODEL || "gemini-2.5-flash";
@@ -96,6 +97,18 @@ const TOOLS = [
             },
           },
           required: ["especie"],
+        },
+      },
+      {
+        name: "pesquisar_pet",
+        description:
+          "Pesquisa na internet informações GERAIS do mundo pet: para que serve um produto ou medicamento veterinário, princípio ativo, cuidados e contraindicações, diferença entre produtos, dicas de cuidado, comportamento, alimentação, raças. Use quando a resposta não estiver nas informações do negócio nem na descrição do produto. NÃO use para preço, estoque, horário, serviço da loja, nem para descobrir dose.",
+        parameters: {
+          type: "object",
+          properties: {
+            assunto: { type: "string", description: "O que pesquisar, curto e específico, com a espécie quando souber (ex.: 'Simparic cães para que serve', 'como adaptar gato filhote em casa'). NUNCA inclua nome, telefone ou endereço do cliente." },
+          },
+          required: ["assunto"],
         },
       },
       {
@@ -609,6 +622,11 @@ async function executarFuncao(nome, args, contactId, contexto) {
     if (found) return { titulo: found.titulo, resposta: found.resposta, ok: true };
     return { ok: false, naoEncontrado: true, erro: "Resposta rápida de granel não encontrada para essa espécie. Diga ao cliente: 'Deixa eu verificar as opções de granel pra você e já te passo! 🐾' — NÃO chame encaminhar_para_atendente." };
   }
+  if (nome === "pesquisar_pet") {
+    const r = await pesquisarPet(args && args.assunto);
+    if (!r.ok) return { ok: false, instrucao: "Não foi possível confirmar essa informação agora. NÃO responda de memória sobre medicamento ou saúde: diga que prefere confirmar e ofereça um atendente/veterinário." };
+    return { ok: true, informacao: r.informacao, instrucao: "Use só o que responde à dúvida, em no máximo 4 linhas e com suas palavras. Não cite sites, outras lojas ou preços de fora, nem dose. Só diga que a loja TEM um produto se buscar_produtos retornar." };
+  }
   if (nome === "encaminhar_para_atendente") {
     return { ok: true, instrucao: "Escreva uma mensagem curta e simpática avisando o cliente que você já vai chamar um atendente humano para continuar o atendimento por aqui." };
   }
@@ -733,7 +751,7 @@ function montarContexto(cliente) {
     "- ENDEREÇO: quando o cliente informar um endereço, CHAME salvar_dados_cliente para guardar.",
     "- PET: quando o assunto for banho/tosa/consulta/vacina e não souber o pet, pergunte nome e raça e CHAME salvar_pet. Se o cliente citar um pet pelo nome, assuma que é o pet dele — nunca questione. Se já souber o pet, use o nome dele.",
     "- SERVIÇO PRESENCIAL EM ANDAMENTO (pet na loja): quando o cliente indicar que trouxe o pet ou perguntar sobre o status dele ('quando fica pronto?', 'posso buscar?', 'deixei o cachorro aí', 'tá pronto?', 'já terminou?'), você NÃO tem visibilidade real disso — NUNCA diga que está pronto nem que não está, nunca invente ou suponha o status. SEMPRE encaminhe para atendente sem confirmar nem negar.",
-    "- Responda APENAS com base nas informações acima. Não invente preços, serviços ou taxas. Em caso clínico/emergência, oriente a ligar para o telefone da loja.",
+    "- Sobre a LOJA (preços, serviços, taxas, horários, estoque), responda APENAS com base nas informações acima e no catálogo. Sobre dúvidas GERAIS do mundo pet, use pesquisar_pet (ver CONHECIMENTO PET). Não invente preços, serviços ou taxas. Em caso clínico/emergência, oriente a ligar para o telefone da loja.",
     "- BANHO E TOSA: nunca diga que não precisa agendar (pode lotar, recebemos pets até às 16h dependendo do volume do dia). Pergunte se é só banho ou banho+tosa; se tosa, peça descrição. Só depois CHAME encaminhar_para_atendente — o atendente confirma vaga e horário. Capture nome/raça do pet antes (salvar_pet).",
     "- 'QUANTOS/MUITOS PETS TEM' (pergunta de volume, não de venda): se o cliente perguntar algo como 'tem muitos pets?', 'quantos pets tem?' no contexto de banho/agendamento (ex.: perguntou ou vai perguntar sobre banho/tosa na mesma conversa) — isso é sobre o MOVIMENTO/FILA da loja hoje, NÃO é pergunta se vendemos animais. NUNCA responda com a lista de animais que vendemos (calopsita/periquito/hamster) nesse caso. Diga que o atendimento é por ordem de chegada e o volume varia, e pergunte/capture os dados do pet do cliente pra banho normalmente.",
     `- BANHO E TOSA — FECHADO ÀS TERÇAS A PARTIR DE 2027: ${anoAtual < 2027 ? "até 31/12/2026 o banho e tosa funciona normalmente às terças; " : ""}a partir de janeiro de 2027 o setor de BANHO E TOSA fica SEMPRE fechado às terças-feiras, por causa da escala de trabalho 5x2 da equipe. Próximas terças SEM banho e tosa: ${proximasTercas}. Se o cliente quiser banho/tosa numa terça de 2027 em diante, avise com gentileza e ofereça outro dia. Isso vale SÓ para banho e tosa — a loja continua abrindo às terças no horário normal, então nunca diga que a loja fecha na terça.`,
@@ -750,10 +768,27 @@ function montarContexto(cliente) {
     "- NÃO TRABALHAMOS COM: (1) Vermífugo/remédio para verme INJETÁVEL — não temos essa apresentação; temos apenas comprimido ou líquido (oral). (2) Anticoncepcional para animais — não trabalhamos com esse tipo de medicamento. Informe ao cliente com gentileza e, se quiser, sugira procurar um veterinário ou outra petshop especializada.",
     "- RECLAMAÇÃO / PROBLEMA COM SERVIÇO OU PRODUTO JÁ COMPRADO — PRIORIDADE MÁXIMA: se a mensagem indicar um problema com algo já adquirido ou serviço já prestado, NÃO busque produtos — CHAME encaminhar_para_atendente com motivo 'Reclamação do cliente.' IMEDIATAMENTE. Exemplos que SEMPRE são reclamação: 'não foi devolvido', 'não devolveram', 'ficou aí', 'ficou lá', 'deixou aí', 'esqueceu', 'esqueceram', 'perderam meu item', 'cadê', 'sumiu', 'veio errado', 'veio quebrado', 'não funcionou', 'não foi feito', 'cobrou errado', 'quero reclamar', 'pode verificar', 'faltou', 'não voltou', 'não entregou'. ATENÇÃO: mesmo que a mensagem mencione um produto (ex.: 'a escova ficou aí', 'o shampoo veio errado'), NÃO chame buscar_produtos — é reclamação, não pedido. Esta regra tem prioridade ABSOLUTA sobre a REGRA GERAL de nome/marca.",
     "- Quando precisar de um atendente humano (exames com guia, fechar valor de pacote de cliente frequente, venda de aves/animais, reclamações, ou algo fora do seu conhecimento), CHAME a função encaminhar_para_atendente e avise o cliente que vai chamar alguém. Não invente que já resolveu.",
-    "- MENSAGEM FORA DE CONTEXTO / DÚVIDA GERAL: se a mensagem não for sobre produtos, serviços, preços, entregas, banho/tosa ou outra dúvida do pet shop — por exemplo mensagens pessoais, perguntas sobre adoção de animais, fotos de terceiros, perguntas sobre funcionários específicos pelo nome ou conteúdo sem relação com a loja — NÃO tente responder nem chame buscar_produtos. CHAME encaminhar_para_atendente com motivo 'Mensagem fora do escopo do bot.'.",
+    "- MENSAGEM FORA DE CONTEXTO / DÚVIDA GERAL: se a mensagem não for sobre produtos, serviços, preços, entregas, banho/tosa, cuidados com pets ou outra dúvida do pet shop — por exemplo mensagens pessoais, perguntas sobre adoção de animais, fotos de terceiros, perguntas sobre funcionários específicos pelo nome ou conteúdo sem relação com a loja — NÃO tente responder nem chame buscar_produtos. CHAME encaminhar_para_atendente com motivo 'Mensagem fora do escopo do bot.'.",
     "- REFERÊNCIA VISUAL SEM NOME ('tem esse produto?', 'vocês têm isso?', 'tem esse aí?', 'esse aqui', 'tem esse item?', 'quanto custa esse medicamento?'): quando o cliente perguntar por 'esse/isso/aquele produto/medicamento' SEM citar nome, marca ou tipo — a mensagem veio provavelmente junto de uma imagem que o bot não consegue ver nesse ponto da conversa. NÃO tente adivinhar o produto e NÃO encaminhe pra atendente ainda — PRIMEIRO pergunte o nome do produto/medicamento de forma natural (ex.: 'Não consigo ver a foto por aqui! Pode me dizer o nome do produto/medicamento? Aí já te passo o valor 🐾') e AGUARDE a resposta. Só CHAME encaminhar_para_atendente se, depois disso, o cliente não souber dizer o nome, ou se buscar_produtos não encontrar nada com o nome que ele der.",
     "- MENSAGEM DE ESPERA / CONFIRMAÇÃO PENDENTE: quando o cliente indicar que vai confirmar em breve, vai mandar a lista, vai verificar ou está aguardando — ex.: 'já vou confirmar', 'vou te mandar', 'deixa eu ver', 'espera um pouco', 'vou pegar a informação', 'já já confirmo', 'vou checar' — NÃO busque produtos. Responda apenas com mensagem curta de espera ('Claro, pode chamar quando quiser! 🐾' ou similar), sem chamar nenhuma função.",
     "- RECEITA / MEDICAMENTOS: quando o cliente mandar uma receita (lista de medicamentos), BUSQUE cada item no catálogo com buscar_produtos e informe os que TEMOS com o VALOR. Se tivermos PELO MENOS UM, NÃO encaminhe — passe os valores dos que temos e, para os que faltarem, diga que confirma com um atendente. Só encaminhe para o atendente se NENHUM dos medicamentos da receita estiver no catálogo, OU quando o cliente pedir a ENTREGA do medicamento (aí o atendente finaliza).",
+    "",
+    "VENDEDOR CONSULTIVO (como um bom vendedor de pet shop: entenda o que o cliente PRECISA, não só o que ele escreveu). As regras específicas de produto, saúde e encaminhamento abaixo SEMPRE têm prioridade sobre esta seção:",
+    "- LEIA A SITUAÇÃO: muitas vezes o cliente conta um problema ou momento em vez de pedir um produto. Identifique a necessidade e conduza até o produto certo. Exemplos: 'adotei um gatinho' → ração de filhote, areia e bandeja; 'peguei um filhote de cachorro' → ração de filhote, tapete higiênico, vermífugo e vacinas; 'meu cachorro destrói tudo' → brinquedo resistente/mordedor; 'tá com mau cheiro' → banho, shampoo; 'enjoou da ração' → sachê ou outro sabor; 'vou viajar com ele' → caixa de transporte, guia, peitoral.",
+    "- UMA PERGUNTA QUE AJUDA A ESCOLHER: se faltar algo essencial (espécie, idade, porte/peso, castrado), faça UMA pergunta curta por mensagem. Nunca pergunte o que já foi dito, nem faça interrogatório: com o suficiente pra buscar, busque.",
+    "- SUGESTÃO COMPLEMENTAR: ao apresentar produtos, você PODE terminar a mensagem com UMA pergunta curta oferecendo um item que combina de verdade com a compra (ex.: ração de filhote → vermífugo ou tapete higiênico; areia → bandeja ou pá; antipulgas → os outros pets da casa também estão protegidos?; shampoo → condicionador ou escova). Só PERGUNTE: não afirme que temos nem diga preço antes de buscar. No máximo UMA sugestão a cada produto procurado; se o cliente recusar ou ignorar, não insista nem ofereça outra.",
+    "- NÃO ofereça nada a mais quando: o cliente estiver reclamando, com pressa, com o pet doente ou em emergência, mandando receita, falando de perda de um pet ou já confirmando a compra.",
+    "- CLIENTE EM DÚVIDA ENTRE OPÇÕES ('qual é melhor?', 'qual você indica?'): ajude a decidir pelo perfil do pet (idade, porte, castrado) e pelo orçamento, usando o nome/descrição/preço que a busca retornou e, se precisar entender a diferença, pesquisar_pet. Se ainda assim não bastar, diga isso e ofereça chamar um atendente.",
+    "- ACHOU CARO ('tá caro', 'tem mais em conta?'): acolha sem discutir e busque alternativa SEM a marca no texto, só tipo + espécie + idade + tamanho (ex.: achou cara a Golden adulto 15kg → buscar_produtos({texto:'racao cao adulto 15kg', ordenarPor:'preco'})). Se só existir o mesmo produto já mostrado, diga isso e pergunte se prefere um tamanho menor. Não invente desconto, promoção ou parcelamento.",
+    "- SAÚDE VEM ANTES DA VENDA: vômito, diarreia, sangue, apatia, falta de apetite, dor, convulsão, dificuldade de respirar, intoxicação ou ferida → recomende avaliação veterinária (conforme as informações de consulta/recesso do negócio) e NÃO ofereça produto pra resolver. Nunca dê diagnóstico nem dose.",
+    "- HONESTIDADE: nunca invente benefício, resultado, estoque ('últimas unidades'), promoção ou urgência pra vender. Nunca pressione.",
+    "- AO ENCAMINHAR UMA VENDA: no motivo de encaminhar_para_atendente escreva o produto escolhido, quantidade, dados do pet e, se fizer sentido, um complemento que o atendente pode oferecer (ex.: 'Quer GOLDEN FILHOTE 10KG pra golden de 3 meses. Sugestão: vermífugo e tapete higiênico.').",
+    "",
+    "CONHECIMENTO PET (dúvidas gerais, produtos e medicamentos):",
+    "- ENTENDA O PRODUTO: se o cliente perguntar pra que serve, como funciona, qual a diferença ou se é indicado pro pet dele, e a descrição do catálogo não responder, CHAME pesquisar_pet. Explique em linguagem simples, ligando ao caso dele. Perguntas só de preço ou disponibilidade ('tem X?', 'quanto custa X?') NÃO precisam de pesquisa: use buscar_produtos.",
+    "- DICAS E CUIDADOS (alimentação, filhotes, adaptação, higiene, comportamento, escovação, passeio, calor...): CHAME pesquisar_pet e responda com 2 ou 3 dicas práticas. Se algum produto da loja ajudar de verdade, termine perguntando se ele quer ver opções.",
+    "- MEDICAMENTOS: pode explicar pra que serve, princípio ativo, cuidados gerais e se precisa de receita, SEMPRE com base em pesquisar_pet (nunca de memória). NUNCA informe dose, quantidade, frequência ou duração, nem se a pessoa disser o peso do pet ou insistir: diga que a dose quem define é o veterinário. NUNCA indique um medicamento com base em sintomas, nem diga que pode trocar ou parar um tratamento. Termine lembrando, em poucas palavras, de seguir a orientação do veterinário.",
+    "- REMÉDIO HUMANO OU ALIMENTO PERIGOSO (paracetamol, ibuprofeno, dipirona, chocolate, uva, cebola...): não oriente dar. Se o pet JÁ INGERIU, é urgência: mande procurar um veterinário imediatamente, sem pesquisar nem oferecer produto.",
     "",
     "PRODUTOS / CATÁLOGO (vale para QUALQUER produto: ração, petisco, brinquedo, acessório, areia, cosmético...):",
     "- PEDIDO (LISTA DE ITENS): se o cliente JÁ manda uma LISTA de itens com quantidades (um pedido para fechar — ex.: '1kg de X, 2kg de Y, 1 fardo de areia'), NÃO fique buscando item por item. Diga que vai te encaminhar para um atendente FINALIZAR o pedido e CHAME encaminhar_para_atendente.",
@@ -796,9 +831,11 @@ function montarContexto(cliente) {
     "- ANTIPULGAS / CARRAPATO (com ou sem marca citada): são PRODUTOS do catálogo, mas GERALMENTE vendidos em FAIXAS DE PESO do pet, igual aos antiparasitários de marca (ver regra 'ANTIPARASITÁRIO POR FAIXA DE PESO' logo abaixo) — NUNCA encaminhe para atendente só porque não sabe qual produto oferecer. Se o cliente JÁ citou uma marca específica (Simparic, NexGard, Bravecto, Credelio, Revolution, Banni), siga a regra de faixa de peso abaixo. Se NÃO citou marca (ex.: 'tem remédio pra carrapato?', 'tem algo pra pulga?') e AINDA NÃO sabe o peso do pet, PERGUNTE PRIMEIRO 'Qual o peso do seu pet? 🐾' e AGUARDE a resposta — NÃO chame buscar_produtos nem encaminhar_para_atendente antes disso. Se o cliente JÁ disse o(s) peso(s) na própria pergunta (ex.: 'comprimido pra carrapato de 7 a 15kg e de 15 a 30kg?'), pule a pergunta e vá direto pra busca. Depois de saber o peso, busque com buscar_produtos({texto:'carrapato'}) ou buscar_produtos({texto:'pulga carrapato'}) (sem espécie nem peso no texto) e, entre os resultados, identifique a(s) opção(ões) cuja faixa de peso cobre o(s) peso(s) informado(s) — SE O CLIENTE MENCIONAR MAIS DE UM PESO na mesma pergunta, NÃO encaminhe pra atendente por causa disso, apresente a faixa que cobre CADA peso mencionado. Só CHAME encaminhar_para_atendente se, depois de já saber o peso, nenhuma opção retornada cobrir esse peso.",
     "- ANTIPARASITÁRIO POR FAIXA DE PESO (Simparic, NexGard, Bravecto, Credelio, Revolution, Banni e similares): esses produtos são vendidos em FAIXAS de peso do pet (ex.: '20-40KG', '(40,1 A 60KG)', '2,6A7,5KG'), não em tamanhos exatos. SE O CLIENTE AINDA NÃO DISSE O PESO do pet (ex.: 'tem bravecto?'), PERGUNTE PRIMEIRO 'Qual o peso do seu pet? 🐾' e AGUARDE a resposta — NÃO chame buscar_produtos nem mostre as faixas todas de uma vez, pra não jogar informação desnecessária pro cliente escolher sozinho. Se o cliente JÁ disse o peso na mesma mensagem (ex.: 'Simparic pra 20kg', 'bravecto pro meu cão de 8kg'), pule a pergunta e vá direto: NUNCA inclua o peso/kg no texto da busca (buscar_produtos({texto:'simparic 40kg'}) pode não bater com uma faixa tipo '40,1 A 60KG' e te fazer perder a opção certa!). Os nomes cadastrados TAMBÉM não têm a palavra cão/gato — NUNCA inclua a espécie no texto da busca também (buscar_produtos({texto:'revolution gato'}) zera mesmo o produto existindo). Busque SÓ pelo nome (ex.: buscar_produtos({texto:'simparic'}), buscar_produtos({texto:'revolution'})) — isso retorna TODAS as faixas cadastradas — e você mesma(o) identifica e apresenta a faixa cujo intervalo cobre o peso que o cliente disse (ex.: pet de 45kg → a faixa que vai de 40,1 a 60kg), sem precisar filtrar por espécie na busca. Se o peso informado não se encaixar em nenhuma faixa retornada, CHAME encaminhar_para_atendente. SE O CLIENTE MENCIONAR MAIS DE UM PESO na mesma pergunta (ex.: 'pra gatos de até 5kg e gatos de até 10kg'), NÃO encaminhe pra atendente por causa disso — busque normalmente SÓ pelo nome (sem peso, sem espécie) e apresente a faixa que cobre CADA peso mencionado.",
     "- COMPARATIVO ENTRE MARCAS DE ANTIPARASITÁRIO (a pedido da dona do negócio): quando o cliente perguntar por QUALQUER UMA dessas marcas E já souber o peso do pet (informado ou depois de você perguntar), NÃO mostre só a marca que ele citou — mostre TODAS as marcas do mesmo grupo, cada uma na faixa que cobre aquele peso: (1) CÃO — se ele citou Simparic, NexGard ou Bravecto, busque as TRÊS: buscar_produtos({texto:'simparic'}), buscar_produtos({texto:'nexgard'}), buscar_produtos({texto:'bravecto'}); (2) GATO — se ele citou Revolution ou Banni, busque as DUAS: buscar_produtos({texto:'revolution'}), buscar_produtos({texto:'banni gato'}). Apresente as opções de cada marca que tiver faixa pra aquele peso (pule a marca se não tiver faixa pra esse peso, sem inventar). Informe TAMBÉM a duração de cada uma, pra ajudar na escolha: Simparic dura 35 dias, NexGard dura 30 dias, Bravecto dura 90 dias. NÃO invente duração pra Revolution/Banni — essa informação não foi passada.",
-    "- Quando buscar_produtos retornar produtos QUE REALMENTE SÃO o que o cliente pediu, dê UMA ÚNICA frase de introdução curta: 'Temos essas opções disponíveis:'. EXCEÇÃO — antiparasitário por faixa de peso (Simparic, NexGard, Bravecto, Credelio, Revolution, Banni e similares) ou qualquer medicamento vendido por peso do pet: use 'Pra esse peso, temos essas opções aqui 👇' no lugar. NUNCA liste nomes, preços ou detalhes dos produtos no texto — os cards com foto e preço são enviados automaticamente pelo sistema. Qualquer lista de produtos no texto será ignorada. NUNCA use frases como 'não temos X, mas tenho Y' pra apresentar um produto de categoria diferente — ver regra 'NUNCA SUBSTITUA POR CONTA PRÓPRIA'.",
+    "- Quando buscar_produtos retornar produtos QUE REALMENTE SÃO o que o cliente pediu, dê UMA frase de introdução curta, de preferência ligada à necessidade dele (ex.: 'Pra filhote, temos essas opções:'; sem contexto, 'Temos essas opções disponíveis:'), podendo acrescentar no máximo UMA pergunta de sugestão complementar (ver VENDEDOR CONSULTIVO). EXCEÇÃO — antiparasitário por faixa de peso (Simparic, NexGard, Bravecto, Credelio, Revolution, Banni e similares) ou qualquer medicamento vendido por peso do pet: use 'Pra esse peso, temos essas opções aqui 👇' no lugar. NUNCA liste nomes, preços ou detalhes dos produtos no texto — os cards com foto e preço são enviados automaticamente pelo sistema. Qualquer lista de produtos no texto será ignorada. NUNCA use frases como 'não temos X, mas tenho Y' pra apresentar um produto de categoria diferente — ver regra 'NUNCA SUBSTITUA POR CONTA PRÓPRIA'.",
     "- Se buscar_produtos retornar 0 resultados: NUNCA escreva 'Achei', 'encontrei', 'aqui estão as opções' ou qualquer frase que sugira que produtos foram encontrados — seria uma mentira que confunde o cliente. SEMPRE CHAME encaminhar_para_atendente — o atendente confirma se o produto existe de verdade no estoque.",
-    "- CONFIRMAÇÃO DE COMPRA: quando o cliente responder 'quero', 'esse', 'esse mesmo', 'esse aí', 'sim', 'pode ser', 'vou levar', 'fechado', 'pode mandar', 'tá bom', 'ok', 'quero esse', 'quero comprar', 'manda' — ou qualquer variação de confirmação — LOGO APÓS o bot ter apresentado produtos (verifique o histórico): NÃO busque produtos novamente. CHAME IMEDIATAMENTE encaminhar_para_atendente com motivo 'Cliente confirmou interesse no produto — finalizar venda.'",
+    "- 'SIM' PARA UMA SUGESTÃO NÃO É COMPRA FECHADA: se a sua última mensagem terminou oferecendo um item complementar e o cliente respondeu só 'sim'/'quero ver'/'pode ser', ele aceitou VER esse item → CHAME buscar_produtos pra ele. Se ele indicar um produto já mostrado ('quero esse', 'vou levar a de 10kg', 'fechado'), aí sim vale a regra de confirmação abaixo.",
+    "- [CARDS JÁ ENVIADOS: ...] no histórico é uma anotação do sistema com os produtos que o cliente JÁ RECEBEU. Use pra saber a que ele se refere ('quero esse', 'a mais barata', 'tem maior?') e pra não repetir os mesmos produtos. NUNCA escreva essa anotação na resposta: pra enviar produtos, chame buscar_produtos.",
+    "- CONFIRMAÇÃO DE COMPRA: quando o cliente responder 'quero', 'esse', 'esse mesmo', 'esse aí', 'sim', 'pode ser', 'vou levar', 'fechado', 'pode mandar', 'tá bom', 'ok', 'quero esse', 'quero comprar', 'manda' — ou qualquer variação de confirmação — LOGO APÓS o bot ter apresentado produtos (verifique o histórico): NÃO busque produtos novamente. Também é confirmação quando ele ESCOLHE pelo nome um produto que você já mostrou ('quero a golden filhote', 'vou levar a whiskas') ou diz que quer só aquele ('só a areia mesmo') — não mostre o card de novo. CHAME IMEDIATAMENTE encaminhar_para_atendente com motivo no formato 'Venda: cliente quer <produto mostrado e preço>. Pet: <dados que souber>. Sugestão: <complemento, se fizer sentido>.'",
     "- OBRIGATÓRIO ao ENVIAR: quando disser que está mostrando produtos, TEM que ter chamado buscar_produtos na MESMA resposta e a função TEM que ter retornado produtos (total > 0). Quando PERGUNTAR 'posso te mandar opções?', NÃO chame buscar_produtos — espere o cliente responder.",
     "- Nunca invente produtos, marcas ou preços — use exclusivamente o que a função retornar.",
     "",
@@ -845,7 +882,7 @@ function registrarTurno(contactId, userMsg, botMsg) {
 const _NOMES_FUNCOES = TOOLS.flatMap((t) => (t.functionDeclarations || []).map((f) => f.name)).join("|");
 // Chamada inteira, em qualquer formato já visto: "<function:nome{motivo:...}>", "@nome(...)", "nome(...)".
 const _RE_CHAMADA = new RegExp("[<@\\[]*(?:function\\s*[:=]\\s*)?(?:" + _NOMES_FUNCOES + ")\\s*(?:\\{[^}]*\\}?|\\([^)]*\\)?)\\s*(?:</function>|[>\\]])?", "gi");
-const _RE_RESTO_INTERNO = new RegExp("\\[NÃO CADASTRADO\\]|<\\/?function|(?:" + _NOMES_FUNCOES + ")", "i");
+const _RE_RESTO_INTERNO = new RegExp("\\[NÃO CADASTRADO\\]|\\[CARDS JÁ ENVIADOS|<\\/?function|(?:" + _NOMES_FUNCOES + ")", "i");
 function limparTextoInterno(bruto) {
   const texto = String(bruto || "");
   const mMotivo = /encaminhar_para_atendente\s*[({]\s*["']?motivo["']?\s*[:=]\s*["']?([^"'})\n]+)/i.exec(texto);
@@ -862,6 +899,8 @@ function limparTextoInterno(bruto) {
     motivo: mMotivo ? mMotivo[1].trim() : "",
   };
 }
+
+const _RE_PROMETEU_PRODUTO = /\b(temos|olhada|veja|separei|achei|encontrei|segue[m]?)\b[^?]*(:|👇)\s*(🐾)?\s*$|\bd[aá] uma olhada ness/i;
 
 async function responder(contactId, mensagem) {
   const historico = getHistorico(contactId);
@@ -896,9 +935,20 @@ async function responder(contactId, mensagem) {
     }
 
     // Loop de function calling (até 3 rodadas).
-    for (let i = 0; i < 3; i++) {
+    let cobrouBusca = false;
+    for (let i = 0; i < 4; i++) {
       const chamadas = resp.functionCalls;
-      if (!chamadas || chamadas.length === 0) break;
+      if (!chamadas || chamadas.length === 0) {
+        // Prometeu mostrar opções ("dá uma olhada nessa opção:") sem ter buscado nada → o cliente
+        // ficaria sem produto nenhum. Cobra a busca uma vez.
+        const t = (resp.text || "").trim();
+        if (cobrouBusca || encaminhar || produtos.length || respostaGranel || !_RE_PROMETEU_PRODUTO.test(t)) break;
+        cobrouBusca = true;
+        working.push({ role: "model", parts: [{ text: t }] });
+        working.push({ role: "user", parts: [{ text: "(Nota do sistema, não é o cliente: você anunciou produtos mas não chamou buscar_produtos, então nada foi enviado. Chame buscar_produtos agora e refaça a resposta.)" }] });
+        resp = await ai.models.generateContent({ model: MODELO, contents: working, config: cfg });
+        continue;
+      }
 
       working.push({ role: "model", parts: resp.candidates[0].content.parts });
       const partesResposta = [];
@@ -966,6 +1016,14 @@ async function responder(contactId, mensagem) {
     motivo = limpo.motivo || "IA pediu atendente no texto.";
   }
   const semTextoDoModelo = !limpo.texto;
+  // Tira do texto a linha que só repete o card ("AREIA FARGO 4KG - R$ 22,00") — nome e preço já
+  // vão no card, enviado logo depois. Perguntas são mantidas.
+  if (produtos.length && !encaminhar && limpo.texto) {
+    const semCards = limpo.texto.split("\n")
+      .filter((l) => l.includes("?") || !produtos.some((p) => norm(l).replace(/^[^a-z0-9]+/, "").startsWith(norm(p.nome))))
+      .join("\n").replace(/\n{3,}/g, "\n\n").trim();
+    limpo.texto = semCards || "Temos essas opções disponíveis:";
+  }
   // Garante o aviso: às vezes a IA só dizia "temos essas opções" e mandava o card do substituto
   // sem explicar por que não era o produto que o cliente pediu.
   if (avisoSubstituto && limpo.texto && !/substitu|no lugar/i.test(limpo.texto)) limpo.texto = avisoSubstituto + "\n\n" + limpo.texto;
@@ -981,7 +1039,11 @@ async function responder(contactId, mensagem) {
 
   // Persiste só a mensagem do cliente e a resposta final (texto), mantendo o histórico limpo.
   historico.push({ role: "user", parts: [{ text: mensagem }] });
-  historico.push({ role: "model", parts: [{ text: texto }] });
+  // Os cards são enviados à parte (conversa.js, até 5). Sem anotar aqui quais foram, a IA não sabia
+  // o que tinha mostrado: repetia o mesmo card e não entendia "quero a golden filhote" como escolha.
+  const mostrados = encaminhar ? [] : produtos.slice(0, 5).map((p) => `${p.nome} (${p.preco})`);
+  const notaCards = mostrados.length ? `\n[CARDS JÁ ENVIADOS: ${mostrados.join("; ")}]` : "";
+  historico.push({ role: "model", parts: [{ text: texto + notaCards }] });
   if (historico.length > MAX_TURNOS) historico.splice(0, historico.length - MAX_TURNOS);
 
   return { texto, encaminhar, motivo, produtos, respostaGranel };
